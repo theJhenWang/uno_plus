@@ -334,6 +334,35 @@ describe('重連', () => {
     }
   });
 
+  it('在房間等待時重新整理，座位還在（不會被踢出房間）', async () => {
+    const host = await makeClient('房主');
+    const { code } = await call<{ code: string }>(host.socket, 'room:create', ROOM);
+
+    const guest = await makeClient('路人');
+    await call(guest.socket, 'room:join', { code });
+    await call(guest.socket, 'room:ready', { ready: true });
+
+    // 重新整理＝斷線後用同一個 token 立刻連回來
+    guest.socket.disconnect();
+    const revived: ClientSocket = connect(`http://localhost:${port}`, { transports: ['websocket'] });
+    clients.push(revived);
+    await new Promise<void>((resolve) => revived.on('connect', () => resolve()));
+
+    const roomBack = waitFor<'room:state'>(revived, 'room:state', (r) => r !== null);
+    await call<Profile>(revived, 'identify', { sessionToken: guest.profile.sessionToken });
+    const room = (await roomBack) as RoomView;
+
+    expect(room.code).toBe(code);
+    const me = room.players.find((p) => p.id === guest.profile.playerId);
+    expect(me?.connected).toBe(true);
+    expect(me?.isReady).toBe(true);
+
+    // 房主那邊看到的也是同一份名單（監聽要先掛好，pushRoom 是在 ack 之前送出的）
+    const hostView = waitFor<'room:state'>(host.socket, 'room:state', (r) => r !== null);
+    await call(revived, 'room:ready', { ready: false });
+    expect((await hostView as RoomView).players.map((p) => p.id)).toContain(guest.profile.playerId);
+  });
+
   it('沒帶 token 就是新玩家，不會撿到別人的座位', async () => {
     const host = await makeClient('房主');
     await call(host.socket, 'room:create', ROOM);
@@ -349,5 +378,56 @@ describe('重連', () => {
     expect(profile.playerId).not.toBe(host.profile.playerId);
     expect(await state).toBeNull();
     await expect(call(stranger, 'room:leave')).resolves.toBeNull();
+  });
+});
+
+describe('玩家設定', () => {
+  it('改暱稱與頭像會回 ack，也會補推 session', async () => {
+    const me = await makeClient('舊名字');
+    const pushed = waitFor<'session'>(me.socket, 'session');
+
+    const acked = await call<Profile>(me.socket, 'profile:update', { nickname: '新名字', avatar: 'robot' });
+
+    expect(acked).toMatchObject({ nickname: '新名字', avatar: 'robot', playerId: me.profile.playerId });
+    // 前端靠這一發把 localStorage 與畫面狀態一起更新
+    expect(await pushed).toMatchObject({ nickname: '新名字', avatar: 'robot' });
+  });
+
+  it('改過的設定會跟著 session 走，重連後還在', async () => {
+    const me = await makeClient('舊名字');
+    await call<Profile>(me.socket, 'profile:update', { nickname: '新名字', avatar: 'robot' });
+
+    me.socket.disconnect();
+    const revived: ClientSocket = connect(`http://localhost:${port}`, { transports: ['websocket'] });
+    clients.push(revived);
+    await new Promise<void>((resolve) => revived.on('connect', () => resolve()));
+
+    const back = await call<Profile>(revived, 'identify', { sessionToken: me.profile.sessionToken });
+    expect(back).toMatchObject({ nickname: '新名字', avatar: 'robot', playerId: me.profile.playerId });
+  });
+
+  it('在房間裡改名，其他人的名單會跟著更新', async () => {
+    const host = await makeClient('房主');
+    const { code } = await call<RoomView>(host.socket, 'room:create', ROOM);
+    const guest = await makeClient('客人');
+    await call(guest.socket, 'room:join', { code });
+
+    const hostView = waitFor<'room:state'>(
+      host.socket,
+      'room:state',
+      (room) => room?.players.some((p) => p.nickname === '改過的客人') ?? false,
+    );
+    await call<Profile>(guest.socket, 'profile:update', { nickname: '改過的客人', avatar: 'robot' });
+
+    const seat = (await hostView as RoomView).players.find((p) => p.id === guest.profile.playerId);
+    expect(seat).toMatchObject({ nickname: '改過的客人', avatar: 'robot' });
+  });
+
+  it('空白暱稱會被擋下來', async () => {
+    const me = await makeClient('舊名字');
+    await expect(call(me.socket, 'profile:update', { nickname: '   ', avatar: 'robot' })).rejects.toThrow('暱稱不能空白');
+
+    const back = await call<Profile>(me.socket, 'identify', { sessionToken: me.profile.sessionToken });
+    expect(back.nickname).toBe('舊名字');
   });
 });
